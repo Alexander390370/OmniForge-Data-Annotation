@@ -1,167 +1,235 @@
 # OmniForge - Full-Modal Private Data Annotation Platform
 
-A fully local, privacy-first data annotation platform with AI-assisted pre-annotation for text, image, audio, and video. Built for 20-30 person teams working in shifts (see Known Limitations for concurrency guidance).
+A fully local, privacy-first data annotation platform with AI-assisted pre-annotation for text, image, and audio. Built around Label Studio plus local model inference on a single consumer GPU.
 
 ![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)
 ![Python 3.10](https://img.shields.io/badge/Python-3.10-blue)
 ![Docker](https://img.shields.io/badge/Docker-Enabled-blue)
-![Modality](https://img.shields.io/badge/Modality-Text_%7C_Image_%7C_Audio_%7C_Video-purple)
-![AI](https://img.shields.io/badge/AI-Ollama_%2B_YOLO_%2B_Whisper-orange)
-![Privacy](https://img.shields.io/badge/Privacy-100%25_Local-brightgreen)
-![Team](https://img.shields.io/badge/Team-20--30_people-lightgrey)
-![GPU](https://img.shields.io/badge/GPU-RTX_4060_8GB-76B900?logo=nvidia&logoColor=white)
+![GPU](https://img.shields.io/badge/VRAM-8GB-green)
 
-## Overview
+---
 
-OmniForge is a full-modal annotation system built for teams that cannot send data off-premises. Instead of relying on cloud APIs, it uses a "Label Studio frontend + local AI backend" microservice architecture, combining local model inference (Ollama, YOLO, Whisper) with a single consumer GPU (RTX 4060). Data stays local; AI handles pre-annotation; humans focus on refinement.
+## What's inside
 
-**Who this is for**: teams that already have Label Studio experience and want to add local AI pre-annotation without adopting a SaaS platform.
+This repo contains the **working code** behind the platform, not just a description of it:
+
+| Layer | Contents | Lines |
+|---|---|---|
+| `backend/` | Three Label Studio ML backends (text / image / audio) | ~410 |
+| `scripts/wsl/` | Linux-side launchers, model manager | ~270 |
+| `scripts/windows/` | Startup, switching, diagnostics, watchdog | ~560 |
+| `docs/` | Upgrade log with real measurements and pitfalls | — |
+
+---
 
 ## Quick Start
 
-Prerequisites: Windows 11 with WSL2, Docker Desktop, an NVIDIA GPU with recent drivers.
+**Prerequisites**: Windows 11 + WSL2 (Ubuntu), Docker, NVIDIA GPU (tested on RTX 4060 Laptop 8GB).
 
 ```text
-1. Configure WSL2 mirrored networking in %USERPROFILE%\.wslconfig
-2. Create the Conda environment: conda create -n ls_ml python=3.10 -y
-3. Clone this repo and cd into it
-4. Run start_all.bat  (starts Label Studio, detects LAN IP, opens browser)
-5. Run switch_text.bat (or switch_image / switch_audio) to bring up one AI backend
+1. Create conda env:  conda create -n ls_ml python=3.10 -y
+2. Install deps:      pip install -r backend/my_image_backend/requirements.txt
+3. Start platform:    scripts\windows\start_all.bat
+4. Start AI backend:  scripts\windows\ai-manager.bat  (choose vision or text)
+5. Open browser:      http://<LAN-IP>:18080
 ```
 
-> ⚠️ First launch will download the Label Studio Docker image and AI model weights — expect several minutes of waiting time.
+---
 
-The `*.bat` scripts are Windows convenience wrappers. Under the hood they invoke WSL shell scripts (`start_ollama.sh` etc.) — Linux users can call those directly.
+## AI Pipelines
+
+All three run as [Label Studio ML Backends](https://labelstud.io/guide/ml.html) — Gunicorn + Flask, OpenAI-compatible where applicable.
+
+### Text — Qwopus3.5-4B-Coder-MTP
+
+| | |
+|---|---|
+| Engine | llama.cpp (OpenAI-compatible API) |
+| Port | 8400 |
+| Context | 96K |
+| VRAM | ~6.6 GB |
+| Throughput | 63 tok/s measured |
+| Fallback | Ollama `qwen2.5:7b-instruct-q4_K_M` |
+
+Serves text classification and customer-service reply pre-annotation. Thinking content is returned in a separate `reasoning_content` field, so the `content` field stays clean for annotation.
+
+### Image — YOLO26m
+
+| | |
+|---|---|
+| Engine | Ultralytics |
+| Port | 9091 |
+| Classes | COCO 80 (mapped to project labels) |
+| VRAM | ~1.5 GB |
+| Confidence | 0.15 (annotation favours recall over precision) |
+
+**Key workaround**: reads images directly from disk (`~/label_studio_data/media/...`) instead of fetching over HTTP. This bypasses Label Studio's 401 on internal image URLs.
+
+### Audio — faster-whisper-large-v3
+
+| | |
+|---|---|
+| Engine | CTranslate2 (CUDA float16) |
+| Port | 9092 |
+| Size | 3.09 GB |
+| VRAM | ~2.5 GB |
+| Params | `beam_size=5, best_of=5, language=zh` |
+
+Falls back through `cuda/float16` → `cuda/int8_float32` → `cpu/int8` if the GPU is unavailable.
+
+---
+
+## VRAM Strategy
+
+Measured on an 8 GB RTX 4060 Laptop:
+
+| Combination | VRAM | Result |
+|---|---|---|
+| image + audio | 4579 MiB | ✅ coexists |
+| text alone | 5648 MiB | ✅ |
+| all three | > 8 GB | ❌ OOM |
+
+So the manager exposes two modes:
+
+```bash
+./ai-manager.sh vision   # yolo26m + whisper-large-v3 together
+./ai-manager.sh text     # Qwopus exclusive (stops the others)
+./ai-manager.sh stop
+./ai-manager.sh status
+```
+
+---
 
 ## Project Structure
 
 ```text
 OmniForge/
-├── admin-ui/                # Admin dashboard frontend
-├── user-ui/                 # Custom user frontend (in development — see Limitations)
-├── my_ollama_backend/       # Text AI backend (port 9090)
-├── my_yolo_backend/         # Image AI backend (port 9091)
-│   └── inject_ai.py         # Headless API injection fallback
-├── my_whisper_backend/      # Audio AI backend (port 9092)
-├── video2frames.bat         # Video frame extraction (custom FPS)
-├── frames2video.bat         # Frame-to-video recomposition
-├── export_delivery.py       # One-click full-modal export tool
-├── backup_data.bat          # Daily backup of ~/label_studio_data
-├── start_all.bat            # One-click startup (cleanup + LS + IP detection)
-├── switch_text.bat          # Exclusive VRAM switch - text mode
-├── switch_image.bat         # Exclusive VRAM switch - image mode
-├── switch_audio.bat         # Exclusive VRAM switch - audio mode
-└── data/                    # Repo-local artifacts (see note below)
+├── backend/
+│   ├── my_text_backend/        # Qwopus / Ollama, port 8400
+│   ├── my_image_backend/       # YOLO26m, port 9091
+│   ├── my_audio_backend/       # faster-whisper-large-v3, port 9092
+│   └── .env.example
+├── scripts/
+│   ├── wsl/
+│   │   ├── ai-manager.sh          # vision / text / stop / status
+│   │   ├── start-local-model.sh   # llama.cpp launcher with VRAM guard
+│   │   ├── stop-backends.sh
+│   │   └── launch-backend.sh
+│   └── windows/
+│       ├── start_all.bat          # platform: WSL + container + keepalive
+│       ├── stop_all.bat
+│       ├── ai-manager.bat         # AI backend menu
+│       ├── switch-backend.ps1
+│       ├── show-urls.ps1          # prints current LAN / ZeroTier URLs
+│       ├── setup-firewall.ps1     # opens 18080
+│       ├── ls-daemon.ps1          # watchdog: restarts container if it dies
+│       └── probe.ps1              # TCP probe that bypasses system proxy
+└── docs/
+    └── UPGRADE-2026-12.md         # upgrade log with measurements
 ```
 
-> **Note on storage locations**: `data/` inside this repo is for repo-local artifacts only. The critical annotation database and media files live at `~/label_studio_data` — a separate location that must be backed up.
+---
 
-## 1. Infrastructure & Network Architecture
+## Network Architecture
 
-- **Host OS**: Windows 11 + WSL2 (Ubuntu 22.04/24.04)
-- **Runtime**: Docker Desktop (WSL2 backend), containerized Label Studio
-- **Data mount**: `~/label_studio_data` (SQLite DB + media files — **back this up regularly**)
-- **Network architecture**:
-  - [DEPRECATED] Ngrok public mapping. Label Studio's strict CSP blocks blob assets over HTTPS tunnels, causing frequent white screens.
-  - [CURRENT] WSL2 mirrored networking (`networkingMode=mirrored`). Configured in `%USERPROFILE%\.wslconfig`. WSL and Windows share the network interface — no more `netsh` port forwarding, no more IP drift across WSL restarts.
-  - Team access: `http://<host-LAN-IP>:18080`
-- **Firewall**: Inbound TCP 18080, 9090, 9091, 9092 allowed. Network profile set to "Private".
+```
+Browser (team)
+    ↓
+<LAN-IP>:18080          ← netsh portproxy (kernel-level)
+    ↓
+127.0.0.1:18082         ← Docker port mapping
+    ↓
+container :8080         ← Label Studio
+```
 
-## 2. Full-Modal AI Pipelines
+**Why the extra hop**: WSL containers have no listening socket on the Windows side. `localhost:18080` works because WSL forwards it internally — but that forward is loopback-only and never binds a real NIC, so the LAN cannot reach it.
 
-All three backends run in a Conda `ls_ml` (Python 3.10) environment, served via Gunicorn.
+`netsh portproxy` gives Windows a genuine `0.0.0.0:18080` listener. Rules persist in the registry across reboots.
 
-### 2.1 Text AI Pipeline (9090)
+> ⚠️ Do **not** implement this as a user-mode TCP forwarder (PowerShell/C#). Measured 8 s per request vs 0.008 s for portproxy — a 1000× regression that makes the browser hang.
 
-- **Model**: Ollama (Qwen 2.5 7B)
-- **Template**: `<TextArea>`, field `$text`
-- **Flow**: Receive task → build prompt → call local API → return text.
+### LAN vs ZeroTier
 
-### 2.2 Image AI Pipeline (9091)
+- **Same Wi-Fi** → `http://<LAN-IP>:18080`, nothing to install
+- **Remote** → ZeroTier; the other side must install the client, join the network, and be authorised in my.zerotier.com
 
-- **Model**: YOLOv8n
-- **Key workaround**: Bypasses Label Studio's HTTP 401 image fetch by reading original images directly from disk. Uses `os.path.expanduser("~/label_studio_data/media...")` — this avoids timeouts that occur when the Docker container tries to download images over its own network.
+The LAN IP changes when you switch networks, so `show-urls.ps1` prints the current addresses each time you run it.
 
-### 2.3 Audio AI Pipeline (9092)
+---
 
-- **Model**: faster-whisper (loaded locally)
-- **Flow**: VAD silence filtering → transcription → segment-level or time-range event annotation.
-- **Note**: Model files are downloaded via `hf-mirror` or manually placed in `~/.cache/whisper` to avoid HuggingFace access issues.
+## Wiring Backends into Label Studio
 
-### 2.4 Video Processing Pipeline
+Two rows in the SQLite database matter:
 
-- `video2frames.bat` calls FFmpeg to extract frames → frames are annotated via the image pipeline → `frames2video.bat` recomposes for demo purposes.
+```sql
+-- backend address
+ml_mlbackend
 
-## 3. Automation & DevOps Layer
+-- project ↔ backend link (empty by default!)
+ml_models_modelinterface_associated_projects
+```
 
-- **`start_all.bat`**: Cleans zombie port processes → starts Label Studio (18080) → detects the real LAN IP (skips VPN/ZeroTier virtual adapters) → opens browser.
-- **`switch_*.bat`**: Exclusive VRAM mode switching. Kills the other backends, brings up the target backend, runs a health check with 30s timeout.
-- **`inject_ai.py`**: Fallback path when the frontend breaks. Obtains session cookie + CSRF token to bypass frontend limitations and push AI predictions through Label Studio's internal REST API. **Note**: this depends on internal Label Studio APIs and may need updating after Label Studio version upgrades.
-- **`backup_data.bat`**: Timestamped `robocopy` of `~/label_studio_data` to a secondary disk, with rotation keeping the last N copies. Run it before ending each work session, or wire it into Task Scheduler.
-- **Backend launchers**: `start_ollama.sh` / `start_yolo.sh` / `start_whisper.sh` inside WSL, loading the Conda environment and running Gunicorn.
+**Critical**: inside the container, `127.0.0.1` points at the container itself, not the host. Use the docker0 gateway:
 
-## 4. Data Delivery & Closed Loop
+```bash
+docker exec label-studio curl -s http://172.17.0.1:9091/health
+# {"model_class":"YoloImagePreannotator","status":"UP"}
+```
 
-- **`export_delivery.py`**: Drag a Label Studio JSON export onto the BAT, and it auto-detects the modality:
-  - **Image**: YOLO TXT (normalized coords) + auto-copied original images
-  - **Text**: `finetune_data.jsonl` (Alpaca format) + `text_classification.csv`
-  - **Audio**: `audio_segments.csv` (with timestamps, labels) + `.jsonl`
-- **Delivery format**: An `OmniForge_Export_<project-name>` folder, ready for client training pipelines.
-- **Backup**: `backup_data.bat` for scheduled copies; also export JSON after each work session as a lightweight safety net.
+The DB is owned by `1001:root`, so edits must happen inside the container:
 
-## 5. Performance & Business Value
+```bash
+docker cp fix_ml.py label-studio:/tmp/fix_ml.py
+docker exec label-studio python /tmp/fix_ml.py
+```
 
-| Dimension | Traditional Team | OmniForge | Core Difference |
-|-----------|-----------------|-----------|-----------------|
-| Driver | Manual labeling | AI pre-annotation + human refinement | Fewer manual steps |
-| Data Security | Cloud or third-party tools | Fully local deployment | Suitable for data-sensitive domains |
-| Tech Stack | LabelImg/CVAT | LS + Docker + WSL2 + YOLO + Whisper | Full-modal coverage |
-| Deployment | Requires a dedicated engineer | One-click scripts | Minimal setup |
-| Delivery | Raw JSON | YOLO/JSONL/CSV export | Ready-to-train outputs |
+See `docs/UPGRADE-2026-12.md` §4 for the full script.
 
-**Throughput reference (single RTX 4060 8GB)**:
+---
 
-- Text: 3,000-5,000 entries/day (input < 2,000 chars)
-- Image: 10,000-15,000 images/day (1080P)
-- Audio: 15-25 hours/day (transcription)
-- Video: 5-7 hours/day (at 1fps extraction)
+## Process Management
 
-*Numbers are from short-sample runs under clean GPU conditions. Real-world throughput will drop with complex samples and long prompts.*
+`nohup cmd &` does **not** survive the WSL session — the process dies when the `wsl.exe` call returns. Use:
 
-In practice, AI pre-annotation typically delivers a 3-5x labeling throughput improvement over fully-manual workflows on suitable datasets.
+```bash
+setsid bash -c "your_command" > log 2>&1 < /dev/null &
+disown
+```
 
-## 6. Known Limitations
+`setsid` creates a new session, detaching from the parent process group. Verified to survive overnight.
 
-- **SQLite is the current database.** Label Studio recommends PostgreSQL for multi-user deployments. SQLite's write lock makes it a poor fit above ~10 concurrent annotators. Team size does not equal concurrent user count — 20-30 annotators working in shifts can stay under this limit, but a single team all submitting at once cannot. Migrating to PostgreSQL should be the first step before scaling past it.
-- **Backend ports 9090-9092 have no authentication or access control.** Any host on the LAN can invoke the endpoints, including the image backend that reads files from disk. **Never expose these ports to the public internet.** Only deploy within a fully trusted internal network. Adding an auth layer or reverse proxy is on the roadmap.
-- **Single-client AI workloads.** The RTX 4060 runs one modality backend at a time. Multi-user concurrent AI pre-annotation will queue or OOM.
-- **`user-ui/` is in development.** The current interface is Label Studio's built-in frontend; the custom user console is not finished.
-- **`inject_ai.py` is version-sensitive.** It relies on Label Studio's internal API shape. Pin your Label Studio version if you depend on it.
+`systemctl --user` was tried and rejected: the DBus socket at `/run/user/1000/bus` is absent in this WSL setup.
 
-## 7. Known Pitfalls & Fixes
+---
 
-### 7.1 Network & Ports
+## Known Limitations
 
-- **`address already in use`**. Stale container or process holding 8080/18080, unkillable from inside WSL. Fix: `taskkill /F /IM docker-proxy.exe` and `sudo fuser -k 8080/tcp` in the BAT script. (Note: 8080 is the historical default; 18080 is what the current scripts bind to.)
-- **LAN team can't access, but `localhost` works.** Windows network profile marked as "Public", or a VPN/ZeroTier virtual adapter was picked by `ipconfig`. Fix: force profile to "Private"; script matches on WLAN/Ethernet keywords to get the real IP.
-- **Ngrok frontend white screen.** Ngrok's HTTPS termination conflicts with Label Studio's strict CSP, which blocks blob assets. Fix: use internal HTTP only; `inject_ai.py` covers the case where the frontend is unusable.
+- **SQLite** is the database. Fine for shift-based teams; migrate to PostgreSQL before running many annotators concurrently.
+- **Backend ports 8400 / 9091 / 9092 have no authentication.** Any host on the LAN can call them. Never expose them to the public internet.
+- **Single GPU.** One modality set at a time (text exclusive, or image + audio together).
+- **COCO-only image classes.** Custom classes (e.g. industrial defects) require retraining.
+- **Label Studio 1.23** disabled legacy API tokens; use JWT or edit the DB directly.
 
-### 7.2 WSL & Docker Environment
+---
 
-- **WSL IP drift on every restart.** Fix: WSL2 mirrored networking, so WSL and Windows share the IP.
-- **Python 3.14 dependency failures.** Fix: use Conda `ls_ml` on Python 3.10.
-- **`bcrypt` error: `AttributeError: module 'bcrypt' has no attribute '__about__'`.** `passlib` incompatible with bcrypt 4.x. Fix: `pip install bcrypt==4.0.1`.
-- **SQLite `NOT NULL constraint failed: users.id`.** Primary key defined as `BigInteger` (for PostgreSQL compat), so SQLite doesn't auto-increment. Fix: use `Integer`.
+## Known Pitfalls
 
-### 7.3 AI Models & VRAM
+| Symptom | Cause | Fix |
+|---|---|---|
+| LAN can't reach, `localhost` works | WSL forward is loopback-only | `netsh portproxy` (see above) |
+| Service "down" but actually fine | Stale `http_proxy` pointing at a dead port | Probe with `TcpClient`, or clear `ProxyEnable` |
+| Container stops after a few minutes | WSL VM reclaimed when last session exits | `setsid` holder process |
+| `'lse' is not recognized` in a `.bat` | UTF-8 BOM breaks `cmd` parsing | Keep `.bat` pure ASCII, no BOM |
+| PowerShell ps1 garbled / syntax error | Missing BOM with Chinese text | Save `.ps1` as UTF-8 **with** BOM |
+| Pre-annotate button missing | Backend not linked to project | Insert into `ml_models_modelinterface_associated_projects` |
+| `curl -C -` hangs at 0 bytes | Resume flag on empty file | Drop `-C -` |
+| Model download stalls | GitHub / HF blocked | Use a proxy or a domestic mirror |
 
-- **VRAM conflicts crash the system.** Ollama uses 5-6GB, YOLO/Whisper use 1-3GB. Fix: exclusive switching via `switch_*.bat`, which kills non-target backends before starting a new one.
-- **Audio model download fails.** Fix: `export HF_ENDPOINT=https://hf-mirror.com`, or place the model file manually in `~/.cache/whisper`.
+---
 
 ## Related Work
 
-- **[OmniForge-Data-Annotation](https://github.com/Alexander390370/OmniForge-Data-Annotation)** — full-modal data annotation
-- **[sd-forge-8gb-vram-setup](https://github.com/Alexander390370/sd-forge-8gb-vram-setup)** — Stable Diffusion on the same 8GB card
+- **[sd-forge-8gb-vram-setup](https://github.com/Alexander390370/sd-forge-8gb-vram-setup)** — Stable Diffusion on the same 8 GB card
 - **[esp32-edge-ai-security](https://github.com/Alexander390370/esp32-edge-ai-security)** — edge AI on the hardware side
 - **[esp32-pwm-fan-controller](https://github.com/Alexander390370/esp32-pwm-fan-controller)** — hardware-side firmware
 

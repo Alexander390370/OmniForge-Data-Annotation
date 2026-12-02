@@ -1,0 +1,36 @@
+# ---- Python ----
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.env
+
+# ---- Model weights (large, download separately) ----
+*.gguf
+*.pt
+*.bin
+*.safetensors
+models/
+
+# ---- Label Studio data (contains annotation DB + media) ----
+label_studio_data/
+data/
+
+# ---- Logs ----
+*.log
+logs/
+
+# ---- OS ----
+Thumbs.db
+.DS_Store
+desktop.ini
+
+# ---- Editor ----
+.vscode/
+.idea/
+*.swp
+
+# ---- Local overrides ----
+*.local
+cordis.patch.yml

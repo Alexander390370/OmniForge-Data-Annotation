@@ -1,0 +1,11 @@
+# Image Backend Requirements
+# Serves: my_image_backend/model.py
+# Port: 9091
+
+label-studio-ml>=1.0.9
+flask>=3.0
+gunicorn>=21.0
+requests>=2.31
+ultralytics>=8.3.0
+opencv-python-headless>=4.9
+numpy>=1.26

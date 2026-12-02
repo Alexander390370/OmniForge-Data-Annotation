@@ -1,0 +1,8 @@
+# Text Backend Requirements
+# Serves: my_text_backend/model.py
+# Port: 8400 (via llama.cpp) or 9090 (via gunicorn)
+
+label-studio-ml>=1.0.9
+flask>=3.0
+gunicorn>=21.0
+requests>=2.31

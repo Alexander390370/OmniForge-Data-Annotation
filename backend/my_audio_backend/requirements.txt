@@ -1,0 +1,8 @@
+# Audio Backend Requirements
+# Serves: my_audio_backend/model.py
+# Port: 9092
+
+label-studio-ml>=1.0.9
+flask>=3.0
+gunicorn>=21.0
+faster-whisper>=1.0.0

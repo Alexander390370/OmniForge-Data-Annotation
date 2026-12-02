@@ -1,0 +1,18 @@
+# Normalize line endings
+* text=auto eol=lf
+
+# Windows scripts must keep CRLF
+*.bat text eol=crlf
+*.cmd text eol=crlf
+*.ps1 text eol=crlf
+
+# Shell scripts must keep LF
+*.sh text eol=lf
+
+# Binary
+*.gguf binary
+*.pt binary
+*.bin binary
+*.png binary
+*.jpg binary
+*.mp3 binary
