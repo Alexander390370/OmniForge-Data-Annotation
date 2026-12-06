@@ -16,9 +16,13 @@ This repo contains the **working code** behind the platform, not just a descript
 | Layer | Contents | Lines |
 |---|---|---|
 | `backend/` | Three Label Studio ML backends (text / image / audio) | ~410 |
-| `scripts/wsl/` | Linux-side launchers, model manager | ~270 |
+| `backend/integration/` | Label Studio wiring & DB repair scripts | ~370 |
+| `scripts/wsl/` | Linux-side launchers, model manager, deploy scripts | ~520 |
 | `scripts/windows/` | Startup, switching, diagnostics, watchdog | ~560 |
-| `docs/` | Upgrade log with real measurements and pitfalls | — |
+| `tools/` | E2E tests, health probes, network verification | ~450 |
+| `docs/` | Upgrade log, deployment guide, integration guide | — |
+
+**~2,300 lines total.** Every script here ran on real hardware.
 
 ---
 
@@ -105,27 +109,67 @@ So the manager exposes two modes:
 ```text
 OmniForge/
 ├── backend/
-│   ├── my_text_backend/        # Qwopus / Ollama, port 8400
-│   ├── my_image_backend/       # YOLO26m, port 9091
-│   ├── my_audio_backend/       # faster-whisper-large-v3, port 9092
+│   ├── my_text_backend/            # Qwopus / Ollama, port 8400
+│   │   ├── model.py
+│   │   ├── model_text_qwopus.py    # llama.cpp variant
+│   │   └── model_ollama_fixed.py   # Ollama fallback
+│   ├── my_image_backend/           # YOLO26m, port 9091
+│   │   ├── model.py
+│   │   └── model_yolo26.py
+│   ├── my_audio_backend/           # faster-whisper-large-v3, port 9092
+│   │   ├── model.py
+│   │   ├── model_whisper_large.py
+│   │   └── model_whisper_fixed.py
+│   ├── integration/                # ⭐ Label Studio wiring
+│   │   ├── fix_ml_backends.py      # 127.0.0.1 -> 172.17.0.1 + backup
+│   │   ├── link_backends.py        # project <-> backend association
+│   │   ├── fix_gateway.py
+│   │   ├── fix_via_container.sh
+│   │   ├── ls_api.py               # REST API wrapper
+│   │   ├── ls_inspect.py           # read-only DB inspection
+│   │   └── ls_token.py             # JWT acquisition
 │   └── .env.example
 ├── scripts/
 │   ├── wsl/
-│   │   ├── ai-manager.sh          # vision / text / stop / status
-│   │   ├── start-local-model.sh   # llama.cpp launcher with VRAM guard
+│   │   ├── ai-manager.sh           # vision / text / stop / status
+│   │   ├── start-local-model.sh    # llama.cpp launcher with VRAM guard
+│   │   ├── deploy-yolo26.sh
+│   │   ├── deploy-whisper-large.sh
+│   │   ├── deploy-text.sh
+│   │   ├── install-ai-services.sh
+│   │   ├── start-detached.sh       # setsid wrapper (survives session exit)
+│   │   ├── keepalive.sh
+│   │   ├── upgrade-yolo.sh
 │   │   ├── stop-backends.sh
 │   │   └── launch-backend.sh
 │   └── windows/
-│       ├── start_all.bat          # platform: WSL + container + keepalive
+│       ├── start_all.bat           # platform: WSL + container + keepalive
 │       ├── stop_all.bat
-│       ├── ai-manager.bat         # AI backend menu
+│       ├── ai-manager.bat          # AI backend menu
 │       ├── switch-backend.ps1
-│       ├── show-urls.ps1          # prints current LAN / ZeroTier URLs
-│       ├── setup-firewall.ps1     # opens 18080
-│       ├── ls-daemon.ps1          # watchdog: restarts container if it dies
-│       └── probe.ps1              # TCP probe that bypasses system proxy
+│       ├── show-urls.ps1           # prints current LAN / ZeroTier URLs
+│       ├── setup-firewall.ps1      # opens 18080
+│       ├── ls-daemon.ps1           # watchdog: restarts container if it dies
+│       └── probe.ps1               # TCP probe that bypasses system proxy
+├── tools/
+│   ├── e2e_image.py                # end-to-end: image pre-annotation
+│   ├── e2e_audio.py                # end-to-end: audio transcription
+│   ├── test_predict.py
+│   ├── test_no_think.py            # verify reasoning_content separation
+│   ├── check_text_empty.py
+│   ├── depcheck.py
+│   ├── raw_resp.py
+│   ├── verify_lan.ps1              # LAN reachability
+│   ├── verify_zerotier.ps1
+│   ├── final_verify.ps1            # full stack check
+│   ├── hairpin_test.ps1            # NAT hairpin behaviour
+│   ├── manual_test.ps1
+│   ├── verify_vision_audio.sh
+│   └── verify_from_container.sh
 └── docs/
-    └── UPGRADE-2026-12.md         # upgrade log with measurements
+    ├── UPGRADE-2026-12.md          # upgrade log with measurements
+    ├── DEPLOYMENT.md               # ⭐ zero-to-working guide
+    └── LABEL-STUDIO-INTEGRATION.md # ⭐ the part that actually blocks people
 ```
 
 ---
@@ -159,6 +203,8 @@ The LAN IP changes when you switch networks, so `show-urls.ps1` prints the curre
 
 ## Wiring Backends into Label Studio
 
+**Full walkthrough: [docs/LABEL-STUDIO-INTEGRATION.md](docs/LABEL-STUDIO-INTEGRATION.md)**
+
 Two rows in the SQLite database matter:
 
 ```sql
@@ -179,11 +225,24 @@ docker exec label-studio curl -s http://172.17.0.1:9091/health
 The DB is owned by `1001:root`, so edits must happen inside the container:
 
 ```bash
-docker cp fix_ml.py label-studio:/tmp/fix_ml.py
-docker exec label-studio python /tmp/fix_ml.py
+docker cp backend/integration/fix_ml_backends.py label-studio:/tmp/
+docker exec label-studio python /tmp/fix_ml_backends.py
+
+docker cp backend/integration/link_backends.py label-studio:/tmp/
+docker exec label-studio python /tmp/link_backends.py
 ```
 
-See `docs/UPGRADE-2026-12.md` §4 for the full script.
+### Diagnostic helpers
+
+```bash
+# read-only: what's the current state?
+docker cp backend/integration/ls_inspect.py label-studio:/tmp/
+docker exec label-studio python /tmp/ls_inspect.py
+
+# end-to-end: does pre-annotation actually work?
+docker cp tools/e2e_image.py label-studio:/tmp/
+docker exec label-studio python /tmp/e2e_image.py
+```
 
 ---
 
